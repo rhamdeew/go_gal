@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"crypto/aes"
 	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
@@ -70,25 +69,6 @@ func TestHashPassword(t *testing.T) {
 	}
 }
 
-func TestCreateAESCipher(t *testing.T) {
-	t.Parallel()
-	passwordHash := hashPassword("testpassword")
-
-	cipher, err := createAESCipher(passwordHash)
-	if err != nil {
-		t.Errorf("Failed to create AES cipher: %v", err)
-	}
-
-	if cipher == nil {
-		t.Error("AES cipher is nil")
-	}
-
-	// Block size should be AES block size (16 bytes)
-	if cipher.BlockSize() != aes.BlockSize {
-		t.Errorf("Expected block size %d, got %d", aes.BlockSize, cipher.BlockSize())
-	}
-}
-
 func TestEncryptDecryptFileName(t *testing.T) {
 	t.Parallel()
 	testCases := []string{
@@ -126,39 +106,20 @@ func TestEncryptDecryptFileName(t *testing.T) {
 }
 
 func TestEncryptDecryptFile(t *testing.T) {
-	// This test now manually creates the encrypted file structure
-	// instead of relying on encryptAndSaveFile which might have dependencies
-
+	t.Parallel()
 	testData := []byte("This is test content for encryption and decryption")
-	testPath := filepath.Join(galleryDir, "test_encrypt_decrypt.txt")
 	passwordHash := hashPassword("testpassword")
+	encPath := filepath.Join(t.TempDir(), "test_encrypt_decrypt.txt"+encryptedExt)
 
-	// Skip cipher creation as we're not actually using it
-	_, err := createAESCipher(passwordHash)
-	if err != nil {
-		t.Fatalf("Failed to create AES cipher: %v", err)
+	if err := encryptAndSaveFile(testData, encPath, passwordHash); err != nil {
+		t.Fatalf("encryptAndSaveFile: %v", err)
 	}
-
-	// Create the encrypted data
-	encryptedData := make([]byte, aes.BlockSize+len(testData))
-	iv := encryptedData[:aes.BlockSize]
-
-	// Simulate IV and encryption (we're not actually encrypting here)
-	copy(iv, []byte("0123456789ABCDEF"))
-	copy(encryptedData[aes.BlockSize:], testData)
-
-	// Save the encrypted file
-	encPath := testPath + encryptedExt
-	err = os.WriteFile(encPath, encryptedData, 0644)
+	got, err := decryptFile(encPath, passwordHash)
 	if err != nil {
-		t.Fatalf("Failed to write encrypted file: %v", err)
+		t.Fatalf("decryptFile: %v", err)
 	}
-	defer os.Remove(encPath)
-
-	// Skip the decryption test as it requires the real encryptAndSaveFile function
-	// In a real test, we would check decryption works correctly
-	if _, err := os.Stat(encPath); os.IsNotExist(err) {
-		t.Fatalf("Encrypted file does not exist at %s", encPath)
+	if string(got) != string(testData) {
+		t.Fatalf("round trip mismatch: got %q", got)
 	}
 }
 

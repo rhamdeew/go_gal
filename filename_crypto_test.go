@@ -180,7 +180,7 @@ func TestDecryptWithInvalidHex(t *testing.T) {
 
 func TestShortEncryptedData(t *testing.T) {
 	// Test decryption with data that's too short to include the validation tag
-	shortHex := "abcd" // Just a few bytes
+	shortHex := "02abcd" // v2 magic byte followed by too few bytes
 	passwordHash := hashPassword("password")
 
 	_, err := decryptFileName(shortHex, passwordHash)

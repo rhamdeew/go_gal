@@ -140,7 +140,6 @@ The codebase includes comprehensive tests in separate `*_test.go` files followin
 
 **Benchmark Tests:**
 - `BenchmarkHashPassword` - Password hashing performance
-- `BenchmarkCreateAESCipher` - Cipher creation performance  
 - `BenchmarkEncryptDecryptData` - File encryption/decryption performance
 - `BenchmarkEncryptDecryptFileName` - Filename encryption performance
 

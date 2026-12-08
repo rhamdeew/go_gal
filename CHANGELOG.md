@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.32] - 2026-12-08
+
+### Removed
+- Support for the v1 encryption format (file contents, file and folder names, SHA-256 key derivation). v1 data now fails with an "unsupported encryption format" error.
+- The `--migrate` flag. To upgrade a v1 gallery, run `--migrate` with v0.0.31 first.
+
+### Security
+- Session cookies are now encrypted as well as signed, so they no longer expose the gallery key.
+- When `GO_GAL_SESSION_KEY` is unset, a random session key is generated at startup instead of a hardcoded default.
+
 ## [0.0.29] - 2026-03-19
 
 ### Fixed

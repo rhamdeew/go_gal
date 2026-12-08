@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/aes"
@@ -50,7 +49,6 @@ import (
 const (
 	fileFormatV2Magic = byte(0x02) // version byte for new file format
 	fileNameV2Magic   = byte(0x02) // version byte for new filename format
-	fileV1Overhead    = int64(56)  // v1: 16 IV + 8 MAC_size + 32 MAC
 	fileV2Overhead    = int64(49)  // v2: 1 version + 16 IV + 32 HMAC
 
 	// maxFileNameBytes is the longest plaintext filename (in bytes) whose v2
@@ -58,6 +56,10 @@ const (
 	// hex(1 version + 12 nonce + name + 16 GCM tag) + ".enc" <= 255
 	maxFileNameBytes = (255-len(".enc"))/2 - 1 - 12 - 16 // 96
 )
+
+// errUnsupportedFormat is returned for data that is not in the v2 format,
+// such as files left over from the v1 format, which is no longer supported.
+var errUnsupportedFormat = errors.New("unsupported encryption format (v1 data must first be migrated with go_gal v0.0.31 -migrate)")
 
 // Login rate limiter
 var (
@@ -255,7 +257,6 @@ func main() {
 	acmeEmail := flag.String("acme-email", "", "Email address for Let's Encrypt notifications")
 	acmeDomain := flag.String("acme-domain", "", "Domain name for Let's Encrypt certificate")
 	acmeCacheDir := flag.String("acme-cache", "acme-cache", "Directory to cache Let's Encrypt certificates")
-	migrate := flag.Bool("migrate", false, "Migrate gallery files from v1 to v2 encryption format")
 	showVersion := flag.Bool("version", false, "Show version information")
 	maxUploadMB := flag.Int64("max-upload-mb", 2048, "Maximum size of a single uploaded file in megabytes")
 	flag.Parse()
@@ -267,21 +268,6 @@ func main() {
 
 	if *showVersion {
 		fmt.Printf("go_gal %s (commit: %s, built: %s)\n", version, commit, date)
-		os.Exit(0)
-	}
-
-	if *migrate {
-		reader := bufio.NewReader(os.Stdin)
-		fmt.Print("Enter gallery password: ")
-		password, _ := reader.ReadString('\n')
-		password = strings.TrimRight(password, "\r\n")
-		if password == "" {
-			log.Fatal("Password cannot be empty")
-		}
-		fmt.Println("Starting migration...")
-		if err := runMigration(password); err != nil {
-			log.Fatalf("Migration failed: %v", err)
-		}
 		os.Exit(0)
 	}
 
@@ -1249,148 +1235,14 @@ func getDecryptedFileSize(filePath, passwordHash string) (int64, error) {
 	}
 	encryptedSize := fileInfo.Size()
 
-	if versionBuf[0] == fileFormatV2Magic {
-		// v2: 1 (version) + 16 (IV) + 32 (HMAC) = 49 bytes overhead
-		if encryptedSize < fileV2Overhead {
-			return 0, fmt.Errorf("encrypted file is too small")
-		}
-		return encryptedSize - fileV2Overhead, nil
+	if versionBuf[0] != fileFormatV2Magic {
+		return 0, errUnsupportedFormat
 	}
-
-	// v1: 16 (IV) + 8 (MAC size header) + 32 (MAC) = 56 bytes overhead
-	if encryptedSize < fileV1Overhead {
+	// v2: 1 (version) + 16 (IV) + 32 (HMAC) = 49 bytes overhead
+	if encryptedSize < fileV2Overhead {
 		return 0, fmt.Errorf("encrypted file is too small")
 	}
-	return encryptedSize - fileV1Overhead, nil
-}
-
-// streamDecryptedFileV1 streams a portion of the decrypted file with memory-efficient HMAC verification (v1 format)
-func streamDecryptedFileV1(w io.Writer, filePath, passwordHash string, start, end int64) error {
-	// Open the encrypted file
-	f, err := os.Open(filePath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	// Read the IV
-	iv := make([]byte, aes.BlockSize)
-	if _, err := io.ReadFull(f, iv); err != nil {
-		return fmt.Errorf("file is corrupted or too small: %v", err)
-	}
-
-	// Read the HMAC size
-	macSizeBuf := make([]byte, 8)
-	if _, err := io.ReadFull(f, macSizeBuf); err != nil {
-		return fmt.Errorf("file is corrupted (missing HMAC size): %v", err)
-	}
-	macSize := int(macSizeBuf[0])
-	if macSize <= 0 || macSize > 64 {
-		return fmt.Errorf("file has invalid MAC size: %d", macSize)
-	}
-
-	// Read the HMAC
-	mac := make([]byte, macSize)
-	if _, err := io.ReadFull(f, mac); err != nil {
-		return fmt.Errorf("file is corrupted (missing HMAC): %v", err)
-	}
-
-	// Get file size
-	fileInfo, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	encryptedSize := fileInfo.Size() - int64(aes.BlockSize) - 8 - int64(macSize)
-	if encryptedSize <= 0 {
-		return fmt.Errorf("file is corrupted (no encrypted data)")
-	}
-
-	// PASS 1: Verify HMAC using streaming (memory efficient)
-	// Read file in chunks to avoid loading entire file into memory
-	chunkSize := int64(64 * 1024) // 64KB chunks - balance between memory and performance
-	h := hmac.New(sha256.New, []byte(passwordHash))
-	chunk := make([]byte, chunkSize)
-	bytesRemaining := encryptedSize
-
-	for bytesRemaining > 0 {
-		// Calculate how much to read this iteration
-		bytesToRead := chunkSize
-		if bytesRemaining < chunkSize {
-			bytesToRead = bytesRemaining
-		}
-
-		// Read chunk
-		n, err := io.ReadFull(f, chunk[:bytesToRead])
-		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-			return fmt.Errorf("file is corrupted (read error during HMAC verification): %v", err)
-		}
-
-		// Update HMAC with this chunk
-		h.Write(chunk[:n])
-		bytesRemaining -= int64(n)
-
-		// If we've read all data, stop
-		if err == io.EOF || err == io.ErrUnexpectedEOF {
-			break
-		}
-	}
-
-	// Verify HMAC
-	expectedMAC := h.Sum(nil)
-	if !hmac.Equal(mac, expectedMAC) {
-		return fmt.Errorf("decryption failed: incorrect password or tampered file")
-	}
-
-	// PASS 2: Read encrypted data up to end position and decrypt
-	// We need to seek back to the start of encrypted data (after IV, HMAC size, and HMAC)
-	_, err = f.Seek(int64(aes.BlockSize)+8+int64(macSize), io.SeekStart)
-	if err != nil {
-		return fmt.Errorf("failed to seek in file: %v", err)
-	}
-
-	// Calculate which part of the encrypted data we need to decrypt
-	// Since we're using CFB mode, we need to decrypt from the beginning up to our end point
-	// But we only write the requested range
-	endByte := end + 1
-	if endByte > encryptedSize {
-		endByte = encryptedSize
-	}
-
-	// Read encrypted data up to end position in chunks
-	encryptedData := make([]byte, endByte)
-	bytesRead := int64(0)
-	for bytesRead < endByte {
-		bytesToRead := chunkSize
-		if remaining := endByte - bytesRead; remaining < chunkSize {
-			bytesToRead = remaining
-		}
-
-		n, err := io.ReadFull(f, encryptedData[bytesRead:bytesRead+bytesToRead])
-		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-			return fmt.Errorf("file is corrupted (read error during data extraction): %v", err)
-		}
-		bytesRead += int64(n)
-
-		if err == io.EOF || err == io.ErrUnexpectedEOF {
-			break
-		}
-	}
-
-	// Create cipher for decryption
-	block, err := createAESCipher(passwordHash)
-	if err != nil {
-		return err
-	}
-
-	// Decrypt the required portion
-	stream := cipher.NewCFBDecrypter(block, iv)
-	decryptedData := make([]byte, endByte)
-	stream.XORKeyStream(decryptedData, encryptedData[:endByte])
-
-	// Write only the requested range
-	rangeData := decryptedData[start:endByte]
-	_, err = w.Write(rangeData)
-	return err
+	return encryptedSize - fileV2Overhead, nil
 }
 
 // thumbnailHandler decrypts and serves a thumbnail image
@@ -2519,75 +2371,10 @@ func loginDelay(ip string) (time.Duration, bool) {
 	return delay, true
 }
 
-// hashPasswordLegacy uses SHA256 — kept for migration compatibility only
-func hashPasswordLegacy(password string) string {
-	hasher := sha256.New()
-	hasher.Write([]byte(password))
-	hasher.Write(saltBytes)
-	return hex.EncodeToString(hasher.Sum(nil))
-}
-
 // hashPassword creates a secure hash from a password using Argon2id
 func hashPassword(password string) string {
 	key := argon2.IDKey([]byte(password), saltBytes, 3, 64*1024, 4, 32)
 	return hex.EncodeToString(key)
-}
-
-// createAESCipher creates an AES cipher from the password hash
-func createAESCipher(passwordHash string) (cipher.Block, error) {
-	// Use first 32 bytes of the hash as the AES-256 key
-	key, _ := hex.DecodeString(passwordHash)
-	if len(key) > 32 {
-		key = key[:32]
-	} else if len(key) < 32 {
-		newKey := make([]byte, 32)
-		copy(newKey, key)
-		key = newKey
-	}
-	return aes.NewCipher(key)
-}
-
-// decryptFileNameV1 is the legacy filename decryption using AES-CFB
-func decryptFileNameV1(encryptedHex string, passwordHash string) (string, error) {
-	// Convert from hex
-	encrypted, err := hex.DecodeString(encryptedHex)
-	if err != nil {
-		return "", err
-	}
-
-	// Ensure we have enough data (at least IV size + validation tag)
-	minSize := aes.BlockSize + 4
-	if len(encrypted) < minSize {
-		return "", errors.New("encrypted data is too short")
-	}
-
-	block, err := createAESCipher(passwordHash)
-	if err != nil {
-		return "", err
-	}
-
-	// Extract IV from the first 16 bytes
-	iv := encrypted[:aes.BlockSize]
-	// The rest is the encrypted data + validation tag
-	encryptedData := encrypted[aes.BlockSize : len(encrypted)-4]
-	encryptedTag := encrypted[len(encrypted)-4:]
-
-	// Decrypt
-	stream := cipher.NewCFBDecrypter(block, iv)
-	decrypted := make([]byte, len(encryptedData))
-	stream.XORKeyStream(decrypted, encryptedData)
-
-	// Decrypt validation tag
-	stream = cipher.NewCFBDecrypter(block, iv)
-	decryptedTag := make([]byte, 4)
-	stream.XORKeyStream(decryptedTag, encryptedTag)
-
-	// Verify the validation tag
-	if string(decryptedTag) != "GOCR" {
-		return "", errors.New("decryption failed: incorrect password")
-	}
-
-	return string(decrypted), nil
 }
 
 // encryptFileNameV2 encrypts a filename using AES-256-GCM
@@ -2695,142 +2482,16 @@ func truncateUTF8(s string, maxBytes int) string {
 	return s
 }
 
-// decryptFileName decrypts a filename, detecting v1 or v2 format
+// decryptFileName decrypts a v2 (AES-256-GCM) filename
 func decryptFileName(encryptedHex string, passwordHash string) (string, error) {
 	data, err := hex.DecodeString(encryptedHex)
 	if err != nil {
 		return "", err
 	}
-	if len(data) > 0 && data[0] == fileNameV2Magic {
-		return decryptFileNameV2(encryptedHex, passwordHash)
+	if len(data) == 0 || data[0] != fileNameV2Magic {
+		return "", errUnsupportedFormat
 	}
-	return decryptFileNameV1(encryptedHex, passwordHash)
-}
-
-// encryptAndSaveFileV1 encrypts and saves a file using v1 format (legacy)
-func encryptAndSaveFileV1(data []byte, path string, passwordHash string) error {
-	block, err := createAESCipher(passwordHash)
-	if err != nil {
-		return err
-	}
-
-	// Create initialization vector
-	iv := make([]byte, aes.BlockSize)
-	if _, err := io.ReadFull(rand.Reader, iv); err != nil {
-		return err
-	}
-
-	// Create the file
-	f, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	// Write IV to the beginning of the file
-	if _, err := f.Write(iv); err != nil {
-		return err
-	}
-
-	// Encrypt the data
-	stream := cipher.NewCFBEncrypter(block, iv)
-	encrypted := make([]byte, len(data))
-	stream.XORKeyStream(encrypted, data)
-
-	// Create HMAC for authenticated encryption
-	h := hmac.New(sha256.New, []byte(passwordHash))
-	h.Write(encrypted) // Add the encrypted data to HMAC
-	mac := h.Sum(nil)
-
-	// Write the HMAC size and value
-	macSize := make([]byte, 8)
-	// Store the MAC size (which is fixed anyway, but for completeness)
-	macSize[0] = byte(len(mac))
-	if _, err := f.Write(macSize); err != nil {
-		return err
-	}
-	if _, err := f.Write(mac); err != nil {
-		return err
-	}
-
-	// Write the encrypted data
-	if _, err := f.Write(encrypted); err != nil {
-		return err
-	}
-
-	return nil
-}
-
-// encryptAndSaveFileStreamV1 encrypts and saves a file using streaming (for large files) - legacy v1 format
-func encryptAndSaveFileStreamV1(reader io.Reader, path string, passwordHash string) error {
-	if reader == nil {
-		return errors.New("reader cannot be nil")
-	}
-
-	block, err := createAESCipher(passwordHash)
-	if err != nil {
-		return err
-	}
-
-	// Create initialization vector
-	iv := make([]byte, aes.BlockSize)
-	if _, err := io.ReadFull(rand.Reader, iv); err != nil {
-		return err
-	}
-
-	// Create the file
-	f, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	// Write IV to the beginning of the file
-	if _, err := f.Write(iv); err != nil {
-		return err
-	}
-
-	// Create encryption stream
-	stream := cipher.NewCFBEncrypter(block, iv)
-
-	// We need to buffer encrypted data for HMAC calculation
-	// Use a buffer to hold encrypted data before writing HMAC
-	var encryptedBuffer bytes.Buffer
-	encryptionWriter := &cipherWriteWriter{
-		stream: stream,
-		writer: &encryptedBuffer,
-	}
-
-	// Buffer size for reading from input
-	buf := make([]byte, 32*1024) // 32KB buffer
-
-	// Read, encrypt, and buffer the data
-	_, err = io.CopyBuffer(encryptionWriter, reader, buf)
-	if err != nil {
-		return err
-	}
-
-	// Create HMAC for authenticated encryption
-	h := hmac.New(sha256.New, []byte(passwordHash))
-	h.Write(encryptedBuffer.Bytes()) // Add the encrypted data to HMAC
-	mac := h.Sum(nil)
-
-	// Write the HMAC size and value
-	macSize := make([]byte, 8)
-	macSize[0] = byte(len(mac))
-	if _, err := f.Write(macSize); err != nil {
-		return err
-	}
-	if _, err := f.Write(mac); err != nil {
-		return err
-	}
-
-	// Write the encrypted data
-	if _, err := f.Write(encryptedBuffer.Bytes()); err != nil {
-		return err
-	}
-
-	return nil
+	return decryptFileNameV2(encryptedHex, passwordHash)
 }
 
 // encryptAndSaveFileV2 encrypts data using v2 format: [0x02][IV][HMAC(IV+ciphertext)][ciphertext]
@@ -3163,7 +2824,7 @@ func encryptAndSaveFileStream(reader io.Reader, path string, passwordHash string
 	return encryptAndSaveFileStreamV2(reader, path, passwordHash)
 }
 
-// decryptFile decrypts a file, detecting v1 or v2 format
+// decryptFile decrypts a v2 format file
 func decryptFile(path string, passwordHash string) ([]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -3175,13 +2836,13 @@ func decryptFile(path string, passwordHash string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("file corrupted: %v", err)
 	}
-	if versionBuf[0] == fileFormatV2Magic {
-		return decryptFileV2(path, passwordHash)
+	if versionBuf[0] != fileFormatV2Magic {
+		return nil, errUnsupportedFormat
 	}
-	return decryptFileV1(path, passwordHash)
+	return decryptFileV2(path, passwordHash)
 }
 
-// streamDecryptedFile streams a portion of a decrypted file, detecting v1 or v2 format
+// streamDecryptedFile streams a portion of a decrypted v2 format file
 func streamDecryptedFile(w io.Writer, filePath, passwordHash string, start, end int64) error {
 	// Detect format
 	f, err := os.Open(filePath)
@@ -3195,91 +2856,8 @@ func streamDecryptedFile(w io.Writer, filePath, passwordHash string, start, end 
 		return fmt.Errorf("file corrupted: %v", readErr)
 	}
 
-	if versionBuf[0] == fileFormatV2Magic {
-		return streamDecryptedFileV2(w, filePath, passwordHash, start, end)
+	if versionBuf[0] != fileFormatV2Magic {
+		return errUnsupportedFormat
 	}
-	return streamDecryptedFileV1(w, filePath, passwordHash, start, end)
-}
-
-// cipherWriteWriter is a writer that encrypts data as it writes
-type cipherWriteWriter struct {
-	stream cipher.Stream
-	writer io.Writer
-}
-
-func (w *cipherWriteWriter) Write(data []byte) (int, error) {
-	encrypted := make([]byte, len(data))
-	w.stream.XORKeyStream(encrypted, data)
-	n, err := w.writer.Write(encrypted)
-	if err != nil {
-		return n, err
-	}
-	return len(data), nil // Return original data length, not encrypted length
-}
-
-// decryptFileV1 decrypts a v1 format file (legacy)
-func decryptFileV1(path string, passwordHash string) ([]byte, error) {
-	// Open the encrypted file
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-
-	// Read the IV
-	iv := make([]byte, aes.BlockSize)
-	if _, err := io.ReadFull(f, iv); err != nil {
-		return nil, fmt.Errorf("file is corrupted or too small: %v", err)
-	}
-
-	// Read the HMAC size
-	macSizeBuf := make([]byte, 8)
-	if _, err := io.ReadFull(f, macSizeBuf); err != nil {
-		return nil, fmt.Errorf("file is corrupted (missing HMAC size): %v", err)
-	}
-	macSize := int(macSizeBuf[0])
-	if macSize <= 0 || macSize > 64 { // Sanity check
-		return nil, fmt.Errorf("file has invalid MAC size: %d", macSize)
-	}
-
-	// Read the HMAC
-	mac := make([]byte, macSize)
-	if _, err := io.ReadFull(f, mac); err != nil {
-		return nil, fmt.Errorf("file is corrupted (missing HMAC): %v", err)
-	}
-
-	// Read the rest of the file (encrypted data)
-	fileInfo, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	encryptedSize := fileInfo.Size() - int64(aes.BlockSize) - 8 - int64(macSize)
-	if encryptedSize <= 0 {
-		return nil, errors.New("file is corrupted (no encrypted data)")
-	}
-
-	encryptedData := make([]byte, encryptedSize)
-	if _, err := io.ReadFull(f, encryptedData); err != nil {
-		return nil, fmt.Errorf("file is corrupted (missing encrypted data): %v", err)
-	}
-
-	// Verify HMAC to detect wrong password
-	h := hmac.New(sha256.New, []byte(passwordHash))
-	h.Write(encryptedData)
-	expectedMAC := h.Sum(nil)
-	if !hmac.Equal(mac, expectedMAC) {
-		return nil, errors.New("decryption failed: incorrect password or tampered file")
-	}
-
-	// Decrypt the data
-	block, err := createAESCipher(passwordHash)
-	if err != nil {
-		return nil, err
-	}
-
-	stream := cipher.NewCFBDecrypter(block, iv)
-	decrypted := make([]byte, len(encryptedData))
-	stream.XORKeyStream(decrypted, encryptedData)
-
-	return decrypted, nil
+	return streamDecryptedFileV2(w, filePath, passwordHash, start, end)
 }

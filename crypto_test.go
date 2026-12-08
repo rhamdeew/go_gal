@@ -2,11 +2,8 @@ package main
 
 import (
 	"bytes"
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/rand"
 	"encoding/hex"
-	"fmt"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -58,42 +55,6 @@ func TestGenerateSelfSignedCert(t *testing.T) {
 
 	if !bytes.Contains(keyData, []byte("-----BEGIN RSA PRIVATE KEY-----")) {
 		t.Error("Key file does not contain the expected PEM header")
-	}
-}
-
-func TestAESEncryptionDecryption(t *testing.T) {
-	t.Parallel()
-	// Generate a password hash
-	passwordHash := hashPassword("test_password")
-
-	// Create an AES cipher
-	block, err := createAESCipher(passwordHash)
-	if err != nil {
-		t.Fatalf("Failed to create AES cipher: %v", err)
-	}
-
-	// Test data to encrypt/decrypt
-	originalData := []byte("This is test data for AES encryption and decryption")
-
-	// Encrypt the data
-	encrypted := make([]byte, aes.BlockSize+len(originalData))
-	iv := encrypted[:aes.BlockSize]
-	if _, err := io.ReadFull(rand.Reader, iv); err != nil {
-		t.Fatalf("Failed to generate IV: %v", err)
-	}
-
-	stream := cipher.NewCFBEncrypter(block, iv)
-	stream.XORKeyStream(encrypted[aes.BlockSize:], originalData)
-
-	// Decrypt the data
-	decrypted := make([]byte, len(encrypted)-aes.BlockSize)
-	decStream := cipher.NewCFBDecrypter(block, encrypted[:aes.BlockSize])
-	decStream.XORKeyStream(decrypted, encrypted[aes.BlockSize:])
-
-	// Compare original and decrypted data
-	if !bytes.Equal(originalData, decrypted) {
-		t.Errorf("Decrypted data does not match original data.\nOriginal: %s\nDecrypted: %s",
-			string(originalData), string(decrypted))
 	}
 }
 
@@ -160,43 +121,32 @@ func TestEncryptionIdempotence(t *testing.T) {
 	}
 }
 
-// Helper function for encryption (directly copied from main app logic to ensure tests match implementation)
+// encryptData encrypts data with the real v2 file format and returns the file bytes.
 func encryptData(data []byte, passwordHash string) ([]byte, error) {
-	block, err := createAESCipher(passwordHash)
+	dir, err := os.MkdirTemp("", "go_gal_crypto")
 	if err != nil {
 		return nil, err
 	}
-
-	encrypted := make([]byte, aes.BlockSize+len(data))
-	iv := encrypted[:aes.BlockSize]
-	if _, err := io.ReadFull(rand.Reader, iv); err != nil {
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "data.enc")
+	if err := encryptAndSaveFile(data, path, passwordHash); err != nil {
 		return nil, err
 	}
-
-	stream := cipher.NewCFBEncrypter(block, iv)
-	stream.XORKeyStream(encrypted[aes.BlockSize:], data)
-
-	return encrypted, nil
+	return os.ReadFile(path)
 }
 
-// Helper function for decryption (directly copied from main app logic to ensure tests match implementation)
+// decryptData decrypts bytes in the v2 file format with the real decryptFile.
 func decryptData(data []byte, passwordHash string) ([]byte, error) {
-	block, err := createAESCipher(passwordHash)
+	dir, err := os.MkdirTemp("", "go_gal_crypto")
 	if err != nil {
 		return nil, err
 	}
-
-	if len(data) < aes.BlockSize {
-		return nil, fmt.Errorf("ciphertext too short")
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "data.enc")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		return nil, err
 	}
-
-	iv := data[:aes.BlockSize]
-	decrypted := make([]byte, len(data)-aes.BlockSize)
-
-	stream := cipher.NewCFBDecrypter(block, iv)
-	stream.XORKeyStream(decrypted, data[aes.BlockSize:])
-
-	return decrypted, nil
+	return decryptFile(path, passwordHash)
 }
 
 // Benchmark tests for performance-critical crypto operations
@@ -206,17 +156,6 @@ func BenchmarkHashPassword(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		hashPassword(password)
-	}
-}
-
-func BenchmarkCreateAESCipher(b *testing.B) {
-	passwordHash := hashPassword("testpassword123")
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_, err := createAESCipher(passwordHash)
-		if err != nil {
-			b.Fatal(err)
-		}
 	}
 }
 
@@ -280,4 +219,35 @@ func BenchmarkEncryptDecryptFileName(b *testing.B) {
 			}
 		}
 	})
+}
+
+// v1 data (anything without the v2 magic byte) is no longer supported and
+// must be rejected with errUnsupportedFormat rather than decrypted.
+func TestV1FormatRejected(t *testing.T) {
+	t.Parallel()
+	passwordHash := hashPassword("test_password")
+
+	// v1 file layout: 16-byte IV + 8-byte MAC size + MAC + ciphertext.
+	v1 := make([]byte, 16+8+32+10)
+	v1[0] = 0x01 // anything but fileFormatV2Magic
+	path := filepath.Join(t.TempDir(), "old.enc")
+	if err := os.WriteFile(path, v1, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := decryptFile(path, passwordHash); !errors.Is(err, errUnsupportedFormat) {
+		t.Errorf("decryptFile: want errUnsupportedFormat, got %v", err)
+	}
+	if err := streamDecryptedFile(io.Discard, path, passwordHash, 0, 1); !errors.Is(err, errUnsupportedFormat) {
+		t.Errorf("streamDecryptedFile: want errUnsupportedFormat, got %v", err)
+	}
+	if _, err := getDecryptedFileSize(path, passwordHash); !errors.Is(err, errUnsupportedFormat) {
+		t.Errorf("getDecryptedFileSize: want errUnsupportedFormat, got %v", err)
+	}
+
+	// v1 filename: hex(IV + ciphertext + 4-byte tag), first byte not 0x02.
+	v1Name := hex.EncodeToString(append([]byte{0x01}, make([]byte, 24)...))
+	if _, err := decryptFileName(v1Name, passwordHash); !errors.Is(err, errUnsupportedFormat) {
+		t.Errorf("decryptFileName: want errUnsupportedFormat, got %v", err)
+	}
 }

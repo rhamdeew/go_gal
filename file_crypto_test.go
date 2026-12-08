@@ -2,8 +2,6 @@ package main
 
 import (
 	"bytes"
-	"crypto/aes"
-	"crypto/cipher"
 	"os"
 	"path/filepath"
 	"testing"
@@ -197,112 +195,6 @@ func TestEncryptAndSaveFileStreamErrors(t *testing.T) {
 	if err == nil {
 		t.Error("Expected error with nil reader, but got none")
 		os.Remove(testPath2)
-	}
-}
-
-func TestCipherWriteWriter(t *testing.T) {
-	t.Parallel()
-	passwordHash := hashPassword("testpassword")
-
-	// Create a cipher
-	block, err := createAESCipher(passwordHash)
-	if err != nil {
-		t.Fatalf("Failed to create AES cipher: %v", err)
-	}
-
-	// Create IV
-	iv := make([]byte, aes.BlockSize)
-	for i := range iv {
-		iv[i] = byte(i)
-	}
-
-	// Create cipher stream
-	stream := cipher.NewCFBEncrypter(block, iv)
-
-	// Create a buffer to hold encrypted output
-	var buf bytes.Buffer
-
-	// Create cipherWriteWriter
-	cw := &cipherWriteWriter{
-		stream: stream,
-		writer: &buf,
-	}
-
-	// Test writing data in chunks
-	testData := []byte("This is test data for cipherWriteWriter")
-	chunks := [][]byte{
-		testData[0:10],
-		testData[10:20],
-		testData[20:],
-	}
-
-	totalWritten := 0
-	for _, chunk := range chunks {
-		n, err := cw.Write(chunk)
-		if err != nil {
-			t.Fatalf("Failed to write chunk: %v", err)
-		}
-		if n != len(chunk) {
-			t.Errorf("Expected to write %d bytes, wrote %d", len(chunk), n)
-		}
-		totalWritten += n
-	}
-
-	// Verify we wrote the correct amount
-	if totalWritten != len(testData) {
-		t.Errorf("Expected to write %d bytes total, wrote %d", len(testData), totalWritten)
-	}
-
-	// Verify the buffer has encrypted data (different from original)
-	encryptedData := buf.Bytes()
-	if bytes.Equal(encryptedData, testData) {
-		t.Error("Encrypted data should differ from original data")
-	}
-
-	// Verify the encrypted data is the same length as original
-	if len(encryptedData) != len(testData) {
-		t.Errorf("Encrypted data length (%d) should equal original length (%d)",
-			len(encryptedData), len(testData))
-	}
-}
-
-func TestCipherWriteWriterEmptyWrite(t *testing.T) {
-	t.Parallel()
-	passwordHash := hashPassword("testpassword")
-
-	// Create a cipher
-	block, err := createAESCipher(passwordHash)
-	if err != nil {
-		t.Fatalf("Failed to create AES cipher: %v", err)
-	}
-
-	// Create IV
-	iv := make([]byte, aes.BlockSize)
-
-	// Create cipher stream
-	stream := cipher.NewCFBEncrypter(block, iv)
-
-	// Create a buffer
-	var buf bytes.Buffer
-
-	// Create cipherWriteWriter
-	cw := &cipherWriteWriter{
-		stream: stream,
-		writer: &buf,
-	}
-
-	// Test writing empty data
-	n, err := cw.Write([]byte{})
-	if err != nil {
-		t.Fatalf("Failed to write empty data: %v", err)
-	}
-	if n != 0 {
-		t.Errorf("Expected to write 0 bytes for empty input, wrote %d", n)
-	}
-
-	// Verify buffer is still empty
-	if buf.Len() != 0 {
-		t.Errorf("Buffer should be empty after writing empty data, but has %d bytes", buf.Len())
 	}
 }
 

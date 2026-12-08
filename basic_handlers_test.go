@@ -126,36 +126,3 @@ func TestLogoutHandler(t *testing.T) {
 		t.Errorf("Session still has password hash after logout: %s", hash)
 	}
 }
-
-func TestCreateAESCipherEdgeCases(t *testing.T) {
-	t.Parallel()
-	// Test with short hash
-	shortHash := "abc123" // Too short
-	block, err := createAESCipher(shortHash)
-	if err != nil {
-		t.Errorf("createAESCipher failed with short hash: %v", err)
-	}
-	if block == nil {
-		t.Error("createAESCipher returned nil block with short hash")
-	}
-
-	// Test with hash that's exactly 32 bytes
-	hash32 := hashPassword("password32bytes_________________")
-	block, err = createAESCipher(hash32)
-	if err != nil {
-		t.Errorf("createAESCipher failed with 32-byte hash: %v", err)
-	}
-	if block == nil {
-		t.Error("createAESCipher returned nil block with 32-byte hash")
-	}
-
-	// Test with long hash (more than 32 bytes)
-	longHash := hashPassword("very_long_password_that_generates_a_very_long_hash_value")
-	block, err = createAESCipher(longHash)
-	if err != nil {
-		t.Errorf("createAESCipher failed with long hash: %v", err)
-	}
-	if block == nil {
-		t.Error("createAESCipher returned nil block with long hash")
-	}
-}

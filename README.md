@@ -237,7 +237,9 @@ nssm remove go_gal confirm
 > **This section only applies if you are upgrading from a version older than 0.0.22.**
 > If you are installing fresh or upgrading from 0.0.22 or later, you can skip this section.
 
-Old versions used v1 encryption format (SHA-256 key derivation). New versions use v2 format (Argon2id). The new binary can **read** old v1 files without migration, but migration is strongly recommended for security.
+Old versions used v1 encryption format (SHA-256 key derivation). Current versions use v2 format (Argon2id) and **cannot read v1 data at all**: v1 files and folders fail with an "unsupported encryption format" error.
+
+To upgrade a v1 gallery, run the migration with **go_gal v0.0.31**, the last release that includes `--migrate`. Then install the current version.
 
 ### What changes during migration
 
@@ -264,9 +266,9 @@ cp -r thumbnails/ thumbnails_backup/
 sudo systemctl stop go_gal   # or kill the process
 ```
 
-#### Step 3 — Run migration
+#### Step 3 — Run migration with v0.0.31
 
-Make sure you use the **same** `GO_GAL_SALT` value as your running instance:
+Download the v0.0.31 binary from the GitHub releases page. Make sure you use the **same** `GO_GAL_SALT` value as your running instance:
 
 ```bash
 export GO_GAL_SALT="your-salt"
@@ -294,7 +296,7 @@ Dir errors:       0
 
 If there are any errors, the original files are untouched — restore from backup and report the issue.
 
-#### Step 4 — Restart the server
+#### Step 4 — Install the current version and restart the server
 
 ```bash
 sudo systemctl start go_gal
@@ -341,7 +343,6 @@ Command line arguments:
 --acme-email=<email>   Email address for Let's Encrypt notifications
 --acme-cache=<dir>     Directory to cache Let's Encrypt certificates (default: acme-cache)
 --max-upload-mb=<n>    Maximum size of a single uploaded file in MB (default: 2048)
---migrate              Migrate gallery files from v1 to v2 encryption format
 --version              Show version information
 ```
 
@@ -402,10 +403,8 @@ export GO_GAL_SALT="your-random-secure-salt"
 
 | Version | KDF | File cipher | Filename cipher | Notes |
 |---------|-----|------------|-----------------|-------|
-| v1 (legacy) | SHA-256 | AES-256-CFB + HMAC | AES-256-CFB | Readable by new binary |
-| **v2 (current)** | **Argon2id** | **AES-256-CFB + HMAC(IV+data)** | **AES-256-GCM** | Written by new binary |
-
-New files are always written in v2. Old v1 files remain readable until you run the migration.
+| v1 (removed) | SHA-256 | AES-256-CFB + HMAC | AES-256-CFB | Not supported; migrate with v0.0.31 |
+| **v2 (current)** | **Argon2id** | **AES-256-CFB + HMAC(IV+data)** | **AES-256-GCM** | Only format read and written |
 
 ## GitHub Actions and Releases
 
