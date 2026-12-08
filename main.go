@@ -97,13 +97,32 @@ func isVersionFlag() bool {
 	return false
 }
 
+// newSessionStore builds a cookie store that both signs and encrypts session
+// cookies. The session holds the AES key for the gallery, so a signed-only
+// cookie would expose that key to anyone who can read the cookie.
+// Separate signing and encryption keys are derived from sessionKey.
+func newSessionStore(sessionKey string) *sessions.CookieStore {
+	derive := func(label string) []byte {
+		h := hmac.New(sha256.New, []byte(sessionKey))
+		h.Write([]byte(label))
+		return h.Sum(nil) // 32 bytes
+	}
+	authKey := derive("go_gal session auth")
+	encKey := derive("go_gal session encryption") // AES-256
+	return sessions.NewCookieStore(authKey, encKey)
+}
+
 func initializeApp() {
 	sessionKey := os.Getenv("GO_GAL_SESSION_KEY")
 	if sessionKey == "" {
-		log.Println("Warning: Using default session key. For production, set GO_GAL_SESSION_KEY environment variable.")
-		sessionKey = "gocrypto-gallery-session-key"
+		log.Println("Warning: GO_GAL_SESSION_KEY is not set; using a random session key. Sessions will not survive a restart.")
+		random := make([]byte, 32)
+		if _, err := io.ReadFull(rand.Reader, random); err != nil {
+			log.Fatalf("Failed to generate session key: %v", err)
+		}
+		sessionKey = hex.EncodeToString(random)
 	}
-	store = sessions.NewCookieStore([]byte(sessionKey))
+	store = newSessionStore(sessionKey)
 
 	salt := os.Getenv("GO_GAL_SALT")
 	if salt == "" {
